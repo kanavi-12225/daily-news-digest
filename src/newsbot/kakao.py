@@ -1,4 +1,5 @@
 import json
+import time
 from dataclasses import dataclass
 
 import requests
@@ -8,6 +9,8 @@ from newsbot.config import KAKAO_MEMO_SEND_URL, KAKAO_TEXT_MAX, KAKAO_TOKEN_URL
 TIMEOUT = 15
 EXPIRED_STATUS = 401
 EXPIRED_CODE = -401
+CONNECT_RETRY_WAITS = (10, 20, 40, 60)  # 초. 처음 시도까지 합쳐 최대 5번
+_sleep = time.sleep
 
 
 class KakaoError(Exception):
@@ -38,6 +41,23 @@ def _describe(action: str, resp) -> str:
     return " ".join(parts)
 
 
+def _post_with_retry(post, url: str, **kwargs):
+    """연결 자체가 안 된 경우만 다시 시도한다.
+
+    요청이 서버에 닿지 않은 게 확실해서 다시 보내도 메시지가 중복되지 않는다.
+    (응답 대기 시간 초과는 이미 전달됐을 수 있어 재시도하지 않는다.)
+    """
+    for wait in CONNECT_RETRY_WAITS:
+        try:
+            return post(url, **kwargs)
+        except requests.exceptions.ConnectTimeout:
+            _sleep(wait)
+    try:
+        return post(url, **kwargs)
+    except requests.exceptions.ConnectTimeout:
+        raise KakaoError(f"connect timeout after {len(CONNECT_RETRY_WAITS) + 1} attempts") from None
+
+
 def _truncate(text: str) -> str:
     if len(text) <= KAKAO_TEXT_MAX:
         return text
@@ -54,7 +74,8 @@ def _send(access_token: str, text: str, link_url: str, post):
         "text": _truncate(text),
         "link": {"web_url": link_url, "mobile_web_url": link_url},
     }
-    return post(
+    return _post_with_retry(
+        post,
         KAKAO_MEMO_SEND_URL,
         headers={"Authorization": f"Bearer {access_token}"},
         data={"template_object": json.dumps(template, ensure_ascii=False)},
@@ -75,7 +96,7 @@ def refresh_access_token(
     }
     if client_secret:
         form["client_secret"] = client_secret
-    resp = post(KAKAO_TOKEN_URL, data=form, timeout=TIMEOUT)
+    resp = _post_with_retry(post, KAKAO_TOKEN_URL, data=form, timeout=TIMEOUT)
     if resp.status_code != 200:
         raise KakaoError(_describe("token refresh", resp))
     body = _body(resp)

@@ -1,6 +1,7 @@
 import json
 
 import pytest
+import requests
 
 from newsbot.kakao import KakaoError, TokenPair, refresh_access_token, send_memo, send_with_refresh
 
@@ -170,3 +171,50 @@ def test_on_refresh_not_called_when_no_refresh_needed():
     post = make_post(FakeResp(200, {"result_code": 0}))
     send_with_refresh("K", "A", "R", "hi", "https://x.io", post=post, on_refresh=seen.append)
     assert seen == []
+
+
+def flaky_post(failures, *responses):
+    inner = make_post(*responses)
+    attempts = []
+
+    def post(url, **kwargs):
+        attempts.append(url)
+        if len(attempts) <= failures:
+            raise requests.exceptions.ConnectTimeout("connect timed out")
+        return inner(url, **kwargs)
+
+    post.attempts = attempts
+    return post
+
+
+def test_connect_timeout_is_retried_with_growing_waits(monkeypatch):
+    waits = []
+    monkeypatch.setattr("newsbot.kakao._sleep", waits.append)
+    post = flaky_post(2, FakeResp(200))
+    send_memo("tok", "hi", "https://x.io", post=post)
+    assert len(post.attempts) == 3
+    assert waits == [10, 20]
+
+
+def test_connect_timeout_gives_up_as_kakao_error():
+    post = flaky_post(99)
+    with pytest.raises(KakaoError, match="connect"):
+        send_memo("tok", "hi", "https://x.io", post=post)
+    assert len(post.attempts) == 5
+
+
+def test_token_refresh_also_retries_connect_timeout():
+    post = flaky_post(1, FakeResp(200, {"access_token": "A2"}))
+    assert refresh_access_token("key", "R1", post=post).access_token == "A2"
+
+
+def test_read_timeout_is_not_retried_to_avoid_duplicate_messages():
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        send_memo("tok", "hi", "https://x.io", post=post)
+    assert len(calls) == 1
